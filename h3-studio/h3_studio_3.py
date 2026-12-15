@@ -4272,7 +4272,8 @@ if _CU130_CHILD:
                     if "UnetLoaderGGUFDynamicVRAM" in N
                     else "UnetLoaderGGUF"
                 )
-                base, = call(gguf_loader, unet_name=unet)
+                # ComfyUI-GGUF returns the model first, optionally followed by its filename.
+                base = call(gguf_loader, unet_name=unet)[0]
                 log(f"  ✓ GGUF loader -> {gguf_loader}")
             else:
                 base, = call("UNETLoader", unet_name=unet, weight_dtype=weight_dtype)
