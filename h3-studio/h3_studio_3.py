@@ -2603,7 +2603,9 @@ if _CU130_CHILD:
         AUTO_OPTIMIZE_ATTENTION = False
         if A100_80_PROFILE:
             RESERVE_VRAM = A100_80_RESERVE_VRAM_GIB
-            BLACKWELL_FULL_CARD = True  # compatibility alias: enables HIGH_VRAM path
+            # HIGH_VRAM makes the GPU its own offload target, including LoRA
+            # weight backups. NORMAL_VRAM still permits explicit warm preloads.
+            BLACKWELL_FULL_CARD = False
             log(
                 f"  ✓ A100 80GB profile verified: SM80 · {PHYSICAL_VRAM_GIB:.1f} GiB physical · "
                 f"quality INT8 TE · full-card residency eligible · reserve {RESERVE_VRAM:.1f} GiB"
@@ -3407,11 +3409,11 @@ if _CU130_CHILD:
     from comfy.cli_args import args
     args.reserve_vram = RESERVE_VRAM          # GB kept free for activations
     args.preview_method = "none"              # no per-step preview encode
-    # Full-card Blackwell and A100-80 keep the resident fast path. T4-class cards use Comfy's
+    # Only full-card Blackwell forces GPU-only weight storage. T4-class cards use Comfy's
     # real DynamicVRAM engine (Aimdo) plus LOW_VRAM text-encoder behavior. Merely
     # setting args.lowvram=True is NOT sufficient in library mode: ComfyUI main.py
     # normally initializes comfy_aimdo and flips memory_management.aimdo_enabled.
-    _bw_highvram = bool(BLACKWELL_FULL_CARD and not LOWVRAM_T4_PROFILE)  # includes A100-80 alias
+    _bw_highvram = bool(BLACKWELL_FULL_CARD and not LOWVRAM_T4_PROFILE)
     for _name, _value in {
         "lowvram": bool(LOWVRAM_T4_PROFILE),
         "novram": False,
@@ -3518,19 +3520,11 @@ if _CU130_CHILD:
     ZERO_RELOAD_PARTITIONED = False
     ZERO_RELOAD_MIN_FREE_GIB = 4.5
 
-    # V86-BW1 Blackwell full-residency policy.
-    #
-    # Stock pruned INT8 ConvRot DiT (~19.5 GiB) + Qwen3-VL INT8 ConvRot
-    # (~25.2 GiB) + video/audio VAEs (~5.4 GiB) is ~50.2 GiB of weights before
-    # activations/workspaces/LoRA patch state. Arm full residency whenever the
-    # physical Blackwell has enough room for those weights plus a conservative working
-    # headroom budget. The full 96GB G4 profile qualifies; smaller partitions fall back.
+    # Startup eligibility only. A checkpoint switch or longer shot can change
+    # the budget, so re-evaluate it with the live patchers on each generation.
     FULL_RESIDENCY_WORKING_HEADROOM_GIB = 18.0
     FULL_RESIDENCY_MIN_FREE_BEFORE_DECODE_GIB = 10.0
-    _active_dit_estimate_gib = (
-        T4_DIT_GIB if LOWVRAM_T4_PROFILE else
-        (T4_DIT_GIB if LOWVRAM_T4_PROFILE else 19.55)
-    )
+    _active_dit_estimate_gib = T4_DIT_GIB if LOWVRAM_T4_PROFILE else 19.55
     _full_stack_weights_gib = (
         _active_dit_estimate_gib + TEXT_ENCODER_GIB + VIDEO_VAE_GIB + AUDIO_VAE_GIB
     )
@@ -3563,13 +3557,13 @@ if _CU130_CHILD:
             f"full-resident requirement {_full_stack_required_gib:.1f} GiB"
         )
         log(
-            "  ✓ residency mode -> "
-            + ("FULL STACK RESIDENT (DiT + Qwen3VL + both VAEs)" if FULL_STACK_RESIDENCY
+            "  ✓ startup residency policy -> "
+            + ("full stack eligible, checked per shot" if FULL_STACK_RESIDENCY
                else "PARTITIONED-CARD SAFE TE↔DiT HANDOFF")
         )
         if A100_PROFILE:
             log("  ✓ sparse production backend -> H3SparseAttention available on SM80; dense fallback is PyTorch SDPA")
-            log("  ✓ A100 path -> quality DiT retained; 40GB uses smaller TE + safe handoff, 80GB can stay resident")
+            log("  ✓ A100: CPU weight offload available · 40GB uses sequential loading · 80GB checks each shot")
         else:
             log("  ✓ sparse production backend -> H3SparseAttention AUTO · native Kitchen SM120 preferred when checkpoint-compatible")
             log("  ✓ Blackwell fast path -> full-stack residency at 768-class renders; safe fallback retained")
@@ -3873,44 +3867,76 @@ if _CU130_CHILD:
                 return p
         return None
 
-    def _pin_persistent_stack(model, clip, vae, avae, reason="resident"):
+    def _stack_weight_gib(model, clip, vae, avae, dit_estimate=None):
+        """Measure the active checkpoint, including dtype changes. Unknown DiTs must not force a full load."""
+        total = 0.0
+        for obj, fallback in ((model, dit_estimate), (clip, TEXT_ENCODER_GIB),
+                              (vae, VIDEO_VAE_GIB), (avae, AUDIO_VAE_GIB)):
+            try:
+                size = int(_patcher_from_obj(obj).model_size()) / 1024**3
+            except (AttributeError, TypeError, ValueError, RuntimeError):
+                size = 0
+            if size <= 0:
+                if not fallback:
+                    return None
+                size = float(fallback)
+            total += size
+        return total
+
+    def _sampling_headroom_gib(width, height, frames):
+        # H3 uses five latent time rows per 17 frames plus two for the
+        # final five frames. One FP16 attention projection is 56 x 128
+        # values per spatial token. Allow four Q/K/V sets for intermediate
+        # buffers and workspace. This is a planning estimate, not a peak cap.
+        rows = ((frames - 5) // 17 * 5 + 2) * (width // 32) * (height // 32)
+        projection_gib = rows * 56 * 128 * 2 / 1024**3
+        return max(FULL_RESIDENCY_WORKING_HEADROOM_GIB, RESERVE_VRAM + 12 * projection_gib)
+
+    def _pin_persistent_stack(model, clip, vae, avae, reason="resident", *,
+                              min_free_gib=FULL_RESIDENCY_WORKING_HEADROOM_GIB):
         """Keep the full stack resident; make the already-resident case nearly free."""
         if not FULL_STACK_RESIDENCY:
             return False
         patchers=[]; seen=set()
         for obj in (model, clip, vae, avae):
             p = _patcher_from_obj(obj)
-            if p is None or id(p) in seen:
+            if p is None:
+                return False
+            if id(p) in seen:
                 continue
             seen.add(id(p)); patchers.append(p)
         if not patchers:
             return False
 
-        loaded = list(getattr(mm, "current_loaded_models", []))
-        pending=[]
-        for p in patchers:
-            lm = next((x for x in loaded if _same_patcher(getattr(x, "model", None), p)), None)
-            if lm is None:
-                pending.append(p); continue
-            try:
-                fully_loaded = int(lm.model_loaded_memory()) + (32 << 20) >= int(lm.model_memory())
-            except Exception:
-                fully_loaded = False
-            if not fully_loaded:
-                pending.append(p)
-
-        if not pending:
-            return True
+        def missing_bytes(p):
+            for lm in mm.current_loaded_models:
+                if _same_patcher(getattr(lm, "model", None), p):
+                    missing = int(lm.model_memory()) - int(lm.model_loaded_memory())
+                    return missing if missing > (32 << 20) else 0
+            return max(1, int(p.model_size()))
 
         try:
-            with torch.no_grad():
-                try:
-                    mm.load_models_gpu(pending, force_full_load=True)
-                except TypeError:
-                    mm.load_models_gpu(pending)
-            torch.cuda.synchronize()
+            needed = sum(missing_bytes(p) for p in patchers)
+            if needed:
+                # Never force a load that would consume the sampling reserve.
+                if _resident_free_gib() - needed / 1024**3 < min_free_gib:
+                    log(f"  ↳ skip full stack ({reason}): need {needed/1024**3:.1f} GiB + {min_free_gib:.1f} GiB free")
+                    return False
+                with torch.no_grad():
+                    try:
+                        mm.load_models_gpu(patchers, force_full_load=True)
+                    except TypeError:
+                        mm.load_models_gpu(patchers)
+                torch.cuda.synchronize()
+                if any(missing_bytes(p) for p in patchers):
+                    log(f"  ↳ partial stack after load ({reason})")
+                    return False
             free_b,total_b = torch.cuda.mem_get_info()
-            log(f"  ✓ persistent stack restored ({reason}): {(total_b-free_b)/1024**3:.1f}/{total_b/1024**3:.1f} GiB · {len(pending)} patcher(s)")
+            if free_b / 1024**3 < min_free_gib:
+                log(f"  ↳ low headroom ({reason}): {free_b/1024**3:.2f} GiB free, target {min_free_gib:.2f} GiB")
+                return False
+            if needed:
+                log(f"  ✓ persistent stack restored ({reason}): {(total_b-free_b)/1024**3:.1f}/{total_b/1024**3:.1f} GiB")
             return True
         except Exception as e:
             log(f"  ⚠ persistent-stack pin skipped ({reason}): {e}")
@@ -4403,34 +4429,56 @@ if _CU130_CHILD:
     # is genuinely enough headroom) so first GENERATE avoids an avoidable cold load.
     STARTUP_PARTIAL_MIN_FREE_GIB = max(float(RESERVE_VRAM) + 4.0, 9.0)
 
-    def _log_vram_budget():
-        try:
-            total = torch.cuda.get_device_properties(0).total_memory / 1024**3
-        except Exception:
-            total = 39.5
-        dit_gib = T4_DIT_GIB if LOWVRAM_T4_PROFILE else 19.55
-        dit_label = "T4 Q4_0" if LOWVRAM_T4_PROFILE else "H3 DiT"
-        core = dit_gib + TEXT_ENCODER_GIB
-        all_weights = core + VIDEO_VAE_GIB + AUDIO_VAE_GIB
-        log(f"  VRAM budget -> {dit_label} ~{dit_gib:.2f} GiB + TE ~{TEXT_ENCODER_GIB:.2f} GiB = ~{core:.2f} GiB")
-        log(f"  VRAM budget -> + video/audio VAE ~= {all_weights:.2f} GiB weights vs {total:.1f} GiB physical")
-        if FULL_STACK_RESIDENCY:
-            log(
-                f"  VRAM policy -> FULL-CARD residency: keep DiT + TE + video/audio VAEs warm "
-                f"across conditioning, sampling, decode and queued jobs; "
-                f"estimated requirement {_full_stack_required_gib:.1f} GiB"
-            )
-        else:
-            log(
-                f"  VRAM policy -> preload DiT and keep as many auxiliary models resident as headroom permits; "
-                f"minimum free target {STARTUP_PARTIAL_MIN_FREE_GIB:.1f} GiB"
-            )
+    def _can_keep_stack(weights_gib, headroom_gib):
+        label = "unknown" if weights_gib is None else f"{weights_gib:.1f} GiB"
+        log(f"  VRAM budget: weights {label} + workspace {headroom_gib:.1f} GiB "
+            f"on {_physical_vram_gib:.1f} GiB device")
+        return (FULL_STACK_RESIDENCY and weights_gib is not None
+                and weights_gib + headroom_gib <= _physical_vram_gib)
 
     def _resident_free_gib():
         try:
             return torch.cuda.mem_get_info()[0] / 1024**3
         except Exception:
             return 0.0
+
+    def _prepare_sampler_memory(jid, p, model, clip, vae, avae, width, height, frames):
+        """Choose residency for this attempt, then record the actual handoff."""
+        j = JOBS[jid]
+        forced = str(p.get("_force_te_evict") or "0").lower() in ("1", "true", "yes", "on")
+        j["te_evict_sec"] = 0.0
+        keep_stack = False
+        if FULL_STACK_RESIDENCY and not forced:
+            target = _sampling_headroom_gib(width, height, frames)
+            weights = _stack_weight_gib(model, clip, vae, avae)
+            if _can_keep_stack(weights, target):
+                keep_stack = _pin_persistent_stack(
+                    model, clip, vae, avae, reason="pre-sample", min_free_gib=target)
+
+        if keep_stack:
+            mode = "full_resident"
+        elif (forced or FULL_STACK_RESIDENCY or not ZERO_RELOAD_PARTITIONED
+              or _resident_free_gib() < ZERO_RELOAD_MIN_FREE_GIB):
+            _set_job_stage(jid, "evicting text encoder")
+            j["te_evict_sec"] = round(_selective_te_evict_keep_dit(model), 3)
+            mode = "te_only_evict_forced" if forced else "te_only_evict"
+        else:
+            mode = "zero_reload"
+
+        free = _resident_free_gib()
+        if A100_80_PROFILE and free < RESERVE_VRAM:
+            mm.soft_empty_cache()
+            free = _resident_free_gib()
+        j["residency_mode"] = mode
+        j["pre_sample_free_gib"] = round(free, 3)
+        note = f"Sampler handoff: {mode} · {free:.2f} GiB free"
+        j["memlog"] = j.get("memlog", "") + note + "\n"
+        log("  " + note)
+        if A100_80_PROFILE and free < RESERVE_VRAM:
+            raise RuntimeError(
+                f"Insufficient GPU memory before sampling: {free:.2f} GiB free after offload, "
+                f"{RESERVE_VRAM:.1f} GiB reserve required. Check other GPU workloads or reduce clip size.")
+        return keep_stack
 
     def _load_resident_patcher(obj, label, estimated_gib=0.0, *, mandatory=False):
         """Load one Comfy patcher now while preserving real activation headroom."""
@@ -4473,7 +4521,6 @@ if _CU130_CHILD:
             return False, "T4 DynamicVRAM stays demand-paged"
 
         PROG["stage"] = "startup preload" if reason == "startup" else "loading model to GPU"
-        _log_vram_budget()
         log(f"  ↳ {reason}: preloading base model to GPU -> {unet_name}")
 
         model, clip, vae, avae, info = get_models(
@@ -4483,15 +4530,15 @@ if _CU130_CHILD:
             unet=unet_name,
         )
 
-        if FULL_STACK_RESIDENCY:
-            ok = _pin_persistent_stack(model, clip, vae, avae, reason=reason)
+        weights = _stack_weight_gib(model, clip, vae, avae, estimated_dit_gib)
+        if (_can_keep_stack(weights, FULL_RESIDENCY_WORKING_HEADROOM_GIB)
+                and _pin_persistent_stack(model, clip, vae, avae, reason=reason)):
             free_b, total_b = torch.cuda.mem_get_info()
             used = (total_b-free_b)/1024**3
             total = total_b/1024**3
             note = f"full stack resident · {used:.1f}/{total:.1f} GiB used"
-            if ok:
-                log(f"  ✓ {reason} residency complete: {note}")
-            return bool(ok), note
+            log(f"  ✓ {reason} residency complete: {note}")
+            return True, note
 
         dit_est = float(estimated_dit_gib or 19.55)
         loaded = []
@@ -5975,12 +6022,14 @@ if _CU130_CHILD:
                     attempt_params = dict(restart.params)
                     j["restart_reason"] = restart.reason
                     j["restart_count"] = restarts
-                    gc.collect()
-                    try:
-                        mm.soft_empty_cache()
-                        torch.cuda.empty_cache()
-                    except Exception:
-                        pass
+                # Leave the exception handler first. Its traceback holds the failed
+                # sampler frame and all of its live tensors until 'restart' is cleared.
+                gc.collect()
+                try:
+                    mm.soft_empty_cache()
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
         finally:
             try:
                 _st = str(JOBS.get(jid, {}).get("status") or "")
@@ -6203,41 +6252,10 @@ if _CU130_CHILD:
             j["conditioning_sec"] = round(time.perf_counter() - t_cond0, 3)
             _check_job_cancel(jid)
 
-            # V86 quality encoder policy:
-            # Qwen3-VL INT8 ConvRot (~25.2 GiB binary) plus the ~19.5 GiB H3 DiT
-            # fit together on the full Blackwell card; use the TE-only transition only on partitions.
-            # Full-card Blackwell retains the persistent-residency path.
-            free_gib_before_sample = torch.cuda.mem_get_info()[0] / 1024**3
-            j["pre_sample_free_gib"] = round(free_gib_before_sample, 3)
-            j["te_evict_sec"] = 0.0
-            j["residency_mode"] = "full_resident" if FULL_STACK_RESIDENCY else "zero_reload"
-
-            _force_te_evict = str(p.get("_force_te_evict") or "0").lower() in ("1","true","yes","on")
-            if FULL_STACK_RESIDENCY and not _force_te_evict:
-                # The legacy small-card branch is bypassed on full-card Blackwell so residency
-                # remains persistent across conditioning and sampling.
-                # explicitly keeps TE + DiT + VAEs resident through the sample.
-                _pin_persistent_stack(model, clip, vae, avae, reason="post-conditioning / pre-sample")
-                free_after_pin = torch.cuda.mem_get_info()[0] / 1024**3
-                j["pre_sample_free_gib"] = round(free_after_pin, 3)
-                log(
-                    f"  ✓ FULL-RESIDENT sampler handoff: DiT + TE + VAEs stay on GPU · "
-                    f"{free_after_pin:.2f} GiB free"
-                )
-            elif _force_te_evict or (not ZERO_RELOAD_PARTITIONED) or free_gib_before_sample < ZERO_RELOAD_MIN_FREE_GIB:
-                _set_job_stage(jid, "evicting text encoder")
+            keep_stack = _prepare_sampler_memory(
+                jid, p, model, clip, vae, avae, width, height, n_frames)
+            if not keep_stack:
                 clip = None
-                j["te_evict_sec"] = round(_selective_te_evict_keep_dit(model), 3)
-                j["residency_mode"] = "te_only_evict_forced" if _force_te_evict else "te_only_evict"
-                log(
-                    f"  ↳ {'forced clean-retry' if _force_te_evict else 'partitioned-card'} handoff: "
-                    f"{free_gib_before_sample:.2f} GiB free; using safe TE-only eviction"
-                )
-            else:
-                log(
-                    f"  ✓ ZERO-RELOAD armed: TE + DiT stay resident · "
-                    f"{free_gib_before_sample:.2f} GiB free before sampler"
-                )
 
             guider,  = call("BasicGuider", model=model, conditioning=positive)
             sampler, = call("KSamplerSelect", sampler_name=p["sampler_name"])
@@ -6255,6 +6273,18 @@ if _CU130_CHILD:
                 samples = call("SamplerCustomAdvanced", noise=noise, guider=guider,
                                sampler=sampler, sigmas=sigmas, latent_image=latent)[0]
             except torch.cuda.OutOfMemoryError as _oom_exc:
+                # Once the encoder is off the A100, another identical attempt
+                # cannot free it again. Bypass the sparse projection buffers
+                # once using the existing clean SDPA restart path.
+                if A100_80_PROFILE and not keep_stack:
+                    if sparse_pct <= 0 or p.get("_dense_restart_done") == "1":
+                        raise
+                    reason = "dense_after_sparse_oom"
+                    retry_p = dict(p, sparse_percent="0", _force_te_evict="1",
+                                   _dense_restart_done="1", _restart_from_sampler=reason)
+                    j["sparse_fallback"] = reason
+                    j["sparse_fallback_error"] = str(_oom_exc)[:800]
+                    raise GenerationRestart(retry_p, reason, str(_oom_exc)) from _oom_exc
                 # NEVER resume sampling with the same latent after an OOM. CUDA/Comfy
                 # may have partially touched buffers before raising. Rebuild every
                 # conditioning + latent object in a fresh _generate frame instead.
@@ -6317,30 +6347,26 @@ if _CU130_CHILD:
                 f"residency={j.get('residency_mode')}"
             )
 
-            # V86 residency handoff.
-            # Keep the entire active stack resident whenever the measured Blackwell
-            # budget and current decode headroom permit it. Partitioned cards retain
-            # the proven VAE handoff.
+            # Never restore a stack here that failed the sampling budget.
             _set_job_stage(jid, "preparing decode")
             _unload0 = time.perf_counter()
             free_before_decode_b, total_before_decode_b = torch.cuda.mem_get_info()
             free_before_decode_gib = free_before_decode_b / 1024**3
             j["pre_decode_free_gib"] = round(free_before_decode_gib, 3)
 
-            keep_resident_for_decode = (
-                FULL_STACK_RESIDENCY
-                and free_before_decode_gib >= FULL_RESIDENCY_MIN_FREE_BEFORE_DECODE_GIB
-            )
-
             # Sampler-only objects can go away; model/clip/VAEs remain held by CACHE
             # and, on full-card Blackwell, remain loaded in Comfy's GPU registry.
             guider = sampler = sigmas = noise = positive = latent = None
             gc.collect()
 
+            keep_resident_for_decode = (
+                keep_stack and free_before_decode_gib >= FULL_RESIDENCY_MIN_FREE_BEFORE_DECODE_GIB
+                and _pin_persistent_stack(model, clip, vae, avae, reason="pre-decode",
+                                          min_free_gib=FULL_RESIDENCY_MIN_FREE_BEFORE_DECODE_GIB)
+            )
             if keep_resident_for_decode:
                 j["post_sample_unload_sec"] = 0.0
                 j["residency_mode"] = "full_resident"
-                _pin_persistent_stack(model, clip, vae, avae, reason="pre-decode")
                 free_b, total_b = torch.cuda.mem_get_info()
                 used_gib = (total_b - free_b) / 1024**3
                 MEMLOG = (
@@ -6369,7 +6395,7 @@ if _CU130_CHILD:
                 # handoff. Synchronize instead; VAEDecode will request what it needs.
                 torch.cuda.synchronize()
                 j["post_sample_unload_sec"] = round(time.perf_counter() - _unload0, 3)
-                if FULL_STACK_RESIDENCY:
+                if keep_stack:
                     j["residency_mode"] = "full_resident_low_headroom_handoff"
 
                 free_b, total_b = torch.cuda.mem_get_info()
@@ -6455,7 +6481,7 @@ if _CU130_CHILD:
                 actual_sec = n_frames / MODEL_FPS
                 j["continuation"] = dict(continuity_meta)
 
-            if FULL_STACK_RESIDENCY:
+            if keep_resident_for_decode:
                 # If the model manager moved anything during VAE decode, restore it
                 # immediately so idle VRAM remains warm for the next queued job.
                 try:
@@ -13210,10 +13236,7 @@ Set pass=true only at >= {NEXT_SCENE_STILL_AUDIT_THRESHOLD}/100 and production u
     log("="*74)
     if STARTUP_GPU_PRELOADED:
         log(f"  ✓ Active H3 base model preloaded before UI ready · GPU profile={GPU_PROFILE}.")
-        if FULL_STACK_RESIDENCY:
-            log("  ✓ Residency: full DiT + conditioning TE + video/audio VAEs kept warm.")
-        else:
-            log("  ✓ Residency: DiT kept hot; auxiliary models retained up to safe VRAM headroom.")
+        log("  ✓ Residency: sampler checks the active weights and free VRAM for each shot.")
     else:
         if LOWVRAM_T4_PROFILE:
             log(f"  ✓ T4/LOW-VRAM model: {T4_DIT_FILE} · Dynamic VRAM demand paging by design.")
