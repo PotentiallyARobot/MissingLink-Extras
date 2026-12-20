@@ -4635,6 +4635,23 @@ if _CU130_CHILD:
                 result.append((index, frame))
         return result
 
+    def _configure_reference_follow(p, image_count, video_count):
+        """Use a new shot with Picture 1 at frame zero and the complete Video 1 trim."""
+        if p.get("ref_follow") != "1":
+            return
+        if not image_count or not video_count:
+            raise ValueError("Follow Video 1 needs Picture 1 and Video 1.")
+        if p.get("continuation_mode") in {"masked", "motion"}:
+            raise ValueError("Turn off clip continuity to start a new shot on Picture 1.")
+        p.update(ref_first_guide="1", ref_last_guide="0", image_fit="contain",
+                 length_mode="seconds", playback_speed="1")
+
+    def _set_reference_opening(images, opening):
+        # Reuse the fitted guide, not the VAE's reconstruction. Do not copy the full clip.
+        if opening is not None:
+            with torch.inference_mode():
+                images[0].copy_(opening[0])
+
     def _ref_tags(prompt, images, videos, audios):
         counts = {"Picture": images, "Video": videos, "Audio": audios}
         for kind, number in re.findall(r"<(Picture|Video|Audio)\s+(\d+)>", prompt):
@@ -4759,7 +4776,7 @@ if _CU130_CHILD:
             raise RuntimeError(f"Could not decode audio from {os.path.basename(path)}: {last_err}")
         return None
 
-    def _load_reference_video(path, target_fps=MODEL_FPS, include_audio=True):
+    def _load_reference_video(path, target_fps=MODEL_FPS, include_audio=True, match_frames=None):
         if av is None:
             raise RuntimeError("PyAV is required for Ref2VA video references but is not available in this runtime.")
         with av.open(path) as container:
@@ -4784,12 +4801,19 @@ if _CU130_CHILD:
                 times = [i / max(src_fps, 1e-6) for i in range(len(frames))]
             duration = max(times[-1], (len(frames) - 1) / max(src_fps, 1e-6))
             target_count = max(1, int(round(duration * float(target_fps))) + 1)
-            if abs(src_fps - float(target_fps)) < 0.25 and target_count == len(frames):
+            if match_frames is not None:
+                # H3 truncates references to its 17n+5 grid. Map the whole trim
+                # to that grid instead, preserving both endpoints and frame order.
+                target_count = int(match_frames)
+                sample_times = np.linspace(times[0], times[-1], target_count)
+            else:
+                sample_times = np.arange(target_count, dtype=np.float32) / float(target_fps)
+            if match_frames is None and abs(src_fps - float(target_fps)) < 0.25 and target_count == len(frames):
                 idxs = list(range(len(frames)))
             else:
                 idxs = []
                 src_times = np.asarray(times, dtype=np.float32)
-                for t in (np.arange(target_count, dtype=np.float32) / float(target_fps)):
+                for t in sample_times:
                     pos = int(np.searchsorted(src_times, t, side="left"))
                     if pos >= len(frames):
                         pos = len(frames) - 1
@@ -6163,6 +6187,7 @@ if _CU130_CHILD:
             if width < 32 or height < 32:
                 raise ValueError("width and height must be at least 32")
             mode = (p.get("input_mode") or "fl2va").lower()
+            opening_frame = None
             t_cond0 = time.perf_counter()
             if continuation and continuity_parent and p["continuation_mode"] == "masked":
                 previous, _, _, handover = suite.H3ContinuousLoadLatent().load(
@@ -6189,7 +6214,9 @@ if _CU130_CHILD:
                 ref_videos = {}
                 ref_video_audios = {}
                 for idx, path in enumerate(p.get("ref_videos") or [], start=1):
-                    frames, soundtrack = _load_reference_video(path, include_audio=str(p.get("ref_video_audio", "1")) == "1")
+                    frames, soundtrack = _load_reference_video(
+                        path, include_audio=str(p.get("ref_video_audio", "1")) == "1",
+                        match_frames=n_frames if idx == 1 and p.get("ref_follow") == "1" else None)
                     ref_videos[f"ref_video_{idx}"] = frames
                     if soundtrack is not None:
                         ref_video_audios[f"ref_video_audio_{idx}"] = soundtrack
@@ -6213,6 +6240,8 @@ if _CU130_CHILD:
                     raise RuntimeError("MiniMaxH3AddGuide is unavailable; requested anchors cannot be applied.")
                 for ref_index, frame_index in guides:
                     guide_image = _prepare_frame(p["ref_images"][ref_index - 1], width, height, p.get("image_fit") or "cover")
+                    if frame_index == 0 and p.get("ref_follow") == "1":
+                        opening_frame = guide_image
                     positive, = call("MiniMaxH3AddGuide", positive=positive, latent=latent,
                         vae=vae, image=guide_image, frame_idx=frame_index)
                     log(f"  Ref2VA timed guide: Picture {ref_index} -> frame {frame_index}")
@@ -6429,6 +6458,7 @@ if _CU130_CHILD:
 
             t_vdec0 = time.perf_counter()
             images, = call("VAEDecode", samples=samples, vae=vae)
+            _set_reference_opening(images, opening_frame)
             torch.cuda.synchronize()
             j["video_decode_sec"] = round(time.perf_counter() - t_vdec0, 3)
 
@@ -8533,7 +8563,7 @@ Set pass=true only at >= {NEXT_SCENE_STILL_AUDIT_THRESHOLD}/100 and production u
               "weight_dtype","lora","lora_strength","motion8","motion8_strength","action","action_strength","lightning",
               "lightning_strength","medium8","medium8_strength","taomate","taomate_strength","unet", "use_stage_last", "timeline_action",
               "input_mode", "ref_image_size", "model_profile", "performance_preset", "delivery_resolution",
-              "ref_first_guide", "ref_last_guide", "ref_video_audio", "review_before_timeline",
+              "ref_first_guide", "ref_last_guide", "ref_video_audio", "ref_follow", "review_before_timeline",
               "continuation_mode", "continuation_context", "continuation_audio_context",
               "seam_video_frames", "seam_audio_ms", "seam_luminance")}
         input_mode = (p.get("input_mode") or "fl2va").strip().lower()
@@ -8726,6 +8756,7 @@ Set pass=true only at >= {NEXT_SCENE_STILL_AUDIT_THRESHOLD}/100 and production u
                     counts.append(len(slots))
                 if sum(counts) > 12:
                     raise ValueError("At most 12 reference files combined are supported.")
+                _configure_reference_follow(p, counts[0], counts[1])
                 _ref_guides(p, counts[0])
             except ValueError as exc:
                 return jsonify(error=str(exc)), 400
@@ -8770,6 +8801,8 @@ Set pass=true only at >= {NEXT_SCENE_STILL_AUDIT_THRESHOLD}/100 and production u
             p["ref_images"] = ref_images
             p["ref_videos"] = ref_videos
             p["ref_video_trims"] = ref_video_trims
+            if p.get("ref_follow") == "1":
+                p["duration"] = str(ref_video_trims[0]["duration"])
             p["ref_audios"] = ref_audios
             p["ref_video_audio"] = str(p.get("ref_video_audio") or "1")
             try:
@@ -10072,6 +10105,44 @@ Set pass=true only at >= {NEXT_SCENE_STILL_AUDIT_THRESHOLD}/100 and production u
     .footerlink{display:block;text-align:center;color:#62646d;text-decoration:none;font-size:9px;margin:6px 0 2px}.footerlink:hover{color:var(--accent)}
     @media(max-width:1100px){.topdock{grid-template-columns:minmax(160px,1fr) auto}.main{grid-template-rows:36px minmax(0,1fr) 138px}.gpuoverlay{right:7px;top:7px}}
     @media(max-width:850px){body{overflow:auto}.wrap{height:auto;grid-template-columns:1fr}.side{border-right:0;border-bottom:1px solid var(--line);max-height:none}.main{height:auto;overflow:visible;grid-template-rows:auto 420px 152px;min-height:0}.topdock{grid-template-columns:1fr}.floatpanel.history{left:8px;top:48px}.floatpanel.queue{right:8px;bottom:8px}.timelinehead{align-items:flex-start}.timelineactions{justify-content:flex-start}.projectpopover{left:8px;right:8px;width:auto}.projectline{grid-template-columns:1fr auto}.imageslot{height:126px}.refimageslots{grid-template-columns:1fr 1fr}.consolebox{left:8px;right:8px;top:56px;width:auto}}
+    /* Keep the title and actions visible even when the editor needs to scroll. */
+    .trimmodal{padding:clamp(6px,2vmin,18px)}
+    .trimdialog{display:flex;flex-direction:column;max-width:100%;max-height:100%}
+    .trimdialog .uihead,.trimdialog .uiactions{flex:none}
+    .trimdialog .uihead{padding:6px 12px}
+    .trimdialog .uiclose{flex:none}
+    .trimdialog .uiactions{flex-wrap:wrap;padding:8px 12px;border-top:1px solid var(--line)}
+    .trimdialog .uibody{min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+    .trimdialog .uibody::-webkit-scrollbar{display:block;width:6px}
+    .trimdialog .uibody::-webkit-scrollbar-thumb{background:#454751;border-radius:4px}
+    .trimcontrols,.trimfield{min-width:0}
+    .trimvideo{object-fit:contain;max-height:clamp(130px,calc(100dvh - 430px),290px)}
+    .trimsummary,.trimfield label,.trimhint{font-size:10px}
+    .trimhint{color:#9497a3}
+    @media(min-width:440px){.trimgrid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+    @media(min-width:640px) and (max-height:720px){
+      .trimdialog{width:min(984px,100%)}
+      .trimdialog .uibody{display:grid;grid-template-columns:minmax(0,1fr) minmax(380px,1fr);gap:14px;align-items:center;padding:10px 12px}
+      .trimvideo{height:clamp(150px,calc(100dvh - 136px),290px);max-height:none}
+      .trimsummary{margin-top:0}
+    }
+    @media(max-height:400px){
+      .trimdialog .uihead,.trimdialog .uiactions{padding:4px 10px}
+      .trimdialog .uibody{padding:6px 10px}
+      .trimfield{padding:6px}
+    }
+    .refvideoeditorhint{font-size:10px;color:#a5a6ad}
+    .refvideotrimlabel{font-size:10px}
+    .refvideoassign label{margin-top:0}
+    @media(max-height:400px){
+      .refvideomarkbuttons,.refvideoassign,.refvideoeditorhint{margin-top:4px}
+    }
+    .refmatch{display:flex;align-items:center;gap:6px;color:#e5e6eb;cursor:pointer}
+    .refmatch input{width:auto;margin:0;accent-color:var(--accent)}
+    .refvideomarkbuttons button{padding:8px 5px;font-size:11px}
+    @media(max-width:439px){
+      .refvideoassign,.refvideomarkbuttons{grid-template-columns:1fr}
+    }
     </style></head><body><div class=wrap>
     <div class=side>
     <a class=brand href="https://missinglink.build" target="_blank" rel="noopener"><img id=logo src="https://raw.githubusercontent.com/PotentiallyARobot/MissingLink-Extras/main/image-edit-studio/static/app_logo.png?v=2" alt="" onerror="this.style.display='none'"><span><span class=ml>MISSINGLINK</span> <span class=st>MINIMAX H3</span></span></a>
@@ -10104,7 +10175,7 @@ Set pass=true only at >= {NEXT_SCENE_STILL_AUDIT_THRESHOLD}/100 and production u
     <div class=card><div class=cardtitle>Prompt</div><div class=cardbody>
     <textarea id=prompt placeholder="Describe the shot, motion, camera, environment, soundscape and music..."></textarea>
     <div class=autopromptrow><button id=auto_prompt_btn type=button>✦ AUTO PROMPT</button><button id=next_scene_btn type=button>▣ NEXT SCENE</button><button id=auto_prompt_settings class=gear type=button title="Auto Prompt settings">⚙</button></div>
-    <div class=hint id=auto_prompt_hint><b>RAW LOCAL is the default.</b> GENERATE sends the prompt exactly as shown directly to local H3. ✦ AUTO PROMPT is optional and runs only when you click it.</div>
+    <div class=hint id=auto_prompt_hint><b>RAW LOCAL is the default.</b> GENERATE uses your text locally. Follow Video 1 adds its displayed direction when enabled. ✦ AUTO PROMPT is optional and runs only when you click it.</div>
     </div></div>
 
     <div class=card><div class=cardtitle>Input + Output</div><div class=cardbody>
@@ -10124,6 +10195,11 @@ Set pass=true only at >= {NEXT_SCENE_STILL_AUDIT_THRESHOLD}/100 and production u
     </div>
 
     <div id=mode_panel_ref2va class=modepanel>
+      <label class=refmatch><input id=ref_follow type=checkbox autocomplete=off>Start on Picture 1 and follow Video 1</label>
+      <div id=ref_follow_details class=hint hidden>
+        The first frame uses the full picture, padded if needed. Output matches the video trim and aspect ratio. H3 generates the motion. Studio adds the following direction before your prompt.
+        <div id=ref_follow_instruction>Start with &lt;Picture 1&gt; and preserve its subject and appearance. Follow the movement, timing, framing and camera path of &lt;Video 1&gt; throughout the shot.</div>
+      </div>
       <div class=g2><div><label for=ref_first_guide>First-frame anchor</label><select id=ref_first_guide><option value="0">None</option><option value="1">Picture 1</option><option value="2">Picture 2</option><option value="3">Picture 3</option><option value="4">Picture 4</option><option value="5">Picture 5</option><option value="6">Picture 6</option><option value="7">Picture 7</option><option value="8">Picture 8</option><option value="9">Picture 9</option></select></div><div><label for=ref_last_guide>Last-frame anchor</label><select id=ref_last_guide><option value="0">None</option><option value="1">Picture 1</option><option value="2">Picture 2</option><option value="3">Picture 3</option><option value="4">Picture 4</option><option value="5">Picture 5</option><option value="6">Picture 6</option><option value="7">Picture 7</option><option value="8">Picture 8</option><option value="9">Picture 9</option></select></div></div>
       <div class=hint>Apply pictures as timed guides at frame 0 and the final frame. Keep a stable identity picture and add shot compositions separately.</div>
       <label><input id=ref_video_audio type=checkbox> Include reference-video soundtracks</label>
@@ -10325,19 +10401,22 @@ Set pass=true only at >= {NEXT_SCENE_STILL_AUDIT_THRESHOLD}/100 and production u
       <div id=queue_body class=floatbody><div class=floatempty>Queue is empty.</div></div>
     </section>
     <div id=image_view_modal class=imgmodal role=dialog aria-modal=true aria-label="Image preview"><button id=image_view_close class=imgmodalclose type=button>✕</button><img id=image_view_full alt="Full size reference image"></div>
-    <div id=ref_video_modal class=uimodal role=dialog aria-modal=true aria-labelledby=ref_video_modal_title>
+    <div id=ref_video_modal class="uimodal trimmodal" role=dialog aria-modal=true aria-labelledby=ref_video_modal_title>
       <div class="uidialog trimdialog">
         <div class=uihead><b id=ref_video_modal_title>Reference video editor</b><button id=ref_video_modal_close class=uiclose type=button>✕</button></div>
         <div class=uibody>
           <video id=ref_video_editor class=trimvideo controls playsinline preload=metadata></video>
-          <div class=trimsummary><span id=ref_video_editor_range>0.00–0.00 s</span><span id=ref_video_editor_length><b>0.00 s</b> selected</span></div>
-          <div class=trimgrid>
-            <div class=trimfield><label>Start time <input id=ref_video_start_num type=number min=0 step=.01 value=0></label><input id=ref_video_start_range type=range min=0 max=1 step=.01 value=0></div>
-            <div class=trimfield><label>Stop time <input id=ref_video_end_num type=number min=0 step=.01 value=1></label><input id=ref_video_end_range type=range min=0 max=1 step=.01 value=1></div>
+          <div class=trimcontrols>
+            <div class=trimsummary><span id=ref_video_editor_range>0.00–0.00 s</span><span id=ref_video_editor_length><b>0.00 s</b> selected</span></div>
+            <div class=trimgrid>
+              <div class=trimfield><label>Start time <input id=ref_video_start_num type=number min=0 step=.01 value=0></label><input id=ref_video_start_range aria-label="Start time slider" type=range min=0 max=1 step=.01 value=0></div>
+              <div class=trimfield><label>Stop time <input id=ref_video_end_num type=number min=0 step=.01 value=1></label><input id=ref_video_end_range aria-label="Stop time slider" type=range min=0 max=1 step=.01 value=1></div>
+            </div>
+            <div class=refvideomarkbuttons><button id=ref_video_mark_in type=button>SET START = CURRENT FRAME</button><button id=ref_video_mark_out type=button>SET STOP = CURRENT FRAME</button></div>
+            <div class=refvideoassign><div><label for=ref_video_assign_slot>Reference image slot</label><select id=ref_video_assign_slot><option value=1>Picture 1</option><option value=2>Picture 2</option><option value=3>Picture 3</option><option value=4>Picture 4</option><option value=5>Picture 5</option><option value=6>Picture 6</option><option value=7>Picture 7</option><option value=8>Picture 8</option><option value=9>Picture 9</option></select></div><button id=ref_video_assign_frame type=button>USE CURRENT FRAME</button></div>
+            <label class=refmatch><input id=ref_video_match type=checkbox autocomplete=off><span id=ref_video_match_label>Match output duration and aspect ratio</span></label>
+            <div class=refvideoeditorhint>Select 2–15 s per clip, 15 s total. Use <b id=ref_video_tag></b> for motion in your prompt.</div>
           </div>
-          <div class=refvideomarkbuttons><button id=ref_video_mark_in type=button>SET START = CURRENT FRAME</button><button id=ref_video_mark_out type=button>SET STOP = CURRENT FRAME</button></div>
-          <div class=refvideoassign><div><label>Assign current frame to reference image slot</label><select id=ref_video_assign_slot><option value=1>Picture 1</option><option value=2>Picture 2</option><option value=3>Picture 3</option><option value=4>Picture 4</option><option value=5>Picture 5</option><option value=6>Picture 6</option><option value=7>Picture 7</option><option value=8>Picture 8</option><option value=9>Picture 9</option></select></div><button id=ref_video_assign_frame type=button>USE CURRENT FRAME</button></div>
-          <div class=refvideoeditorhint>Trim is applied server-side before Ref2VA conditioning, including soundtrack trim. Use the player to seek to any frame, then copy that exact frame into a Picture slot for stronger visual anchoring.</div>
         </div>
         <div class=uiactions><div class=trimactionsleft><button id=ref_video_full_clip type=button>FULL CLIP</button></div><button id=ref_video_modal_cancel class=uicancel type=button>Cancel</button><button id=ref_video_modal_apply class="uiconfirm neutral" type=button>Apply</button></div>
       </div>
@@ -10413,23 +10492,25 @@ Set pass=true only at >= {NEXT_SCENE_STILL_AUDIT_THRESHOLD}/100 and production u
         <div class=hint>HF_TOKEN is only needed for private/gated Hugging Face files. CIVITAI_API_KEY is optional and is only needed when CivitAI itself requires authentication for the selected file.</div>
       </div>
     </div>
-    <div id=clip_trim_modal class=uimodal role=dialog aria-modal=true aria-labelledby=clip_trim_title>
+    <div id=clip_trim_modal class="uimodal trimmodal" role=dialog aria-modal=true aria-labelledby=clip_trim_title>
       <div class="uidialog trimdialog">
         <div class=uihead><b id=clip_trim_title>Trim timeline clip</b><button id=clip_trim_close class=uiclose type=button>✕</button></div>
         <div class=uibody>
           <video id=clip_trim_video class=trimvideo controls preload=metadata></video>
-          <div class=trimsummary><span id=clip_trim_range>Frames 1–1</span><span id=clip_trim_length><b>0.00 s</b> selected</span></div>
-          <div class=trimgrid>
-            <div class=trimfield>
-              <label>Start frame <input id=clip_trim_start_num type=number min=1 step=1 value=1></label>
-              <input id=clip_trim_start type=range min=1 max=1 step=1 value=1 aria-label="Clip start frame">
+          <div class=trimcontrols>
+            <div class=trimsummary><span id=clip_trim_range>Frames 1–1</span><span id=clip_trim_length><b>0.00 s</b> selected</span></div>
+            <div class=trimgrid>
+              <div class=trimfield>
+                <label>Start frame <input id=clip_trim_start_num type=number min=1 step=1 value=1></label>
+                <input id=clip_trim_start type=range min=1 max=1 step=1 value=1 aria-label="Clip start frame">
+              </div>
+              <div class=trimfield>
+                <label>End frame <input id=clip_trim_end_num type=number min=1 step=1 value=1></label>
+                <input id=clip_trim_end type=range min=1 max=1 step=1 value=1 aria-label="Clip end frame">
+              </div>
             </div>
-            <div class=trimfield>
-              <label>End frame <input id=clip_trim_end_num type=number min=1 step=1 value=1></label>
-              <input id=clip_trim_end type=range min=1 max=1 step=1 value=1 aria-label="Clip end frame">
-            </div>
+            <div class=trimhint>Non-destructive trim: shorten the clip, or extend it back toward its original first/last frame. The original render stays in History.</div>
           </div>
-          <div class=trimhint>Non-destructive trim: shorten the clip, or extend it back toward its original first/last frame. The original render stays in History.</div>
         </div>
         <div class=uiactions><div class=trimactionsleft><button id=clip_trim_reset type=button>FULL CLIP</button></div><button id=clip_trim_cancel class=uicancel type=button>Cancel</button><button id=clip_trim_apply class="uiconfirm neutral" type=button>Apply trim</button></div>
       </div>
@@ -12234,7 +12315,8 @@ Set pass=true only at >= {NEXT_SCENE_STILL_AUDIT_THRESHOLD}/100 and production u
         const finalSec=Math.max(.01,Number($('duration').value||7));
         f=snapFrames(finalSec*speed*24);
       }
-      const modelSec=f/24, finalSec=modelSec/speed;
+      const modelSec=f/24;
+      const finalSec=(mode==='frames'||$('continuity_enabled').checked)?modelSec/speed:Number($('duration').value||7);
       const trained=f>=124&&f<=362;
       syncMotionPace();
       $('durhint').innerHTML=`→ H3 model: <b>${f} frames / ${modelSec.toFixed(2)}s</b> · final MP4 ≈ <b>${finalSec.toFixed(2)}s</b> · motion pace ${speed.toFixed(2)}×`+
@@ -12311,12 +12393,14 @@ Set pass=true only at >= {NEXT_SCENE_STILL_AUDIT_THRESHOLD}/100 and production u
     const REF_VIDEO_EDIT_STATE={1:{start:0,end:null,duration:0},2:{start:0,end:null,duration:0},3:{start:0,end:null,duration:0}};
     let REF_VIDEO_MODAL_INDEX=0,REF_VIDEO_MODAL_DRAFT=null;
     function firstEmptyRefImageSlot(){for(let i=1;i<=9;i++)if(!$('ref_image_'+i).files[0])return i;return 9}
+    function validRefVideoLength(seconds){return seconds>=2&&seconds<=15.05}
     function syncRefVideoTrimLabel(index){
       const st=REF_VIDEO_EDIT_STATE[index],el=$('ref_video_trim_label_'+index);if(!el)return;
       if(!st||!st.duration){el.textContent='No trim';el.classList.remove('edited');return}
       const end=Number.isFinite(st.end)?st.end:st.duration,sel=Math.max(0,end-st.start);
-      const edited=st.start>.015||end<st.duration-.015,valid=sel>=2&&sel<=15.05;
+      const edited=st.start>.015||end<st.duration-.015,valid=validRefVideoLength(sel);
       el.textContent=!valid?`Needs trim · ${sel.toFixed(2)} s selected (2–15 s required)`:(edited?`Trim ${st.start.toFixed(2)}–${end.toFixed(2)} s · ${sel.toFixed(2)} s selected`:`Full clip · ${st.duration.toFixed(2)} s`);
+      el.textContent+=' · <Video '+index+'>';
       el.classList.toggle('edited',edited||!valid);
     }
     function bindRefVideoInput(index){
@@ -12330,6 +12414,7 @@ Set pass=true only at >= {NEXT_SCENE_STILL_AUDIT_THRESHOLD}/100 and production u
         preview.onloadedmetadata=()=>{
           const d=Number(preview.duration||0);const st=REF_VIDEO_EDIT_STATE[index];st.duration=d;if(!Number.isFinite(st.end)||st.end<=0||st.end>d)st.end=d;
           try{if(d>0.06)preview.currentTime=Math.min(.08,d*.02)}catch(e){}syncRefVideoTrimLabel(index);
+          if(index===1&&$('ref_follow').checked)syncReferenceFollow();
         };
         preview.onerror=()=>{name.textContent=f.name+' · preview unavailable'};try{preview.load()}catch(e){}
       };
@@ -12339,20 +12424,71 @@ Set pass=true only at >= {NEXT_SCENE_STILL_AUDIT_THRESHOLD}/100 and production u
       wrap.onkeydown=e=>{if((e.key==='Enter'||e.key===' ')&&input.files[0]){e.preventDefault();openRefVideoEditor(index)}};
       input.addEventListener('change',()=>sync(true));sync(false);
     }
-    function syncRefVideoEditor(changed=''){
+    function refVideoOutputSize(video){
+      if(!video.videoWidth||!video.videoHeight)return null;
+      const projection=_managedOutputState();
+      if(projection.vr180||projection.equirect360)return null;
+      // Change the aspect ratio at roughly the current render cost.
+      const pixels=(Number($('width').value)||768)*(Number($('height').value)||768);
+      const ratio=video.videoWidth/video.videoHeight;
+      if(!(pixels>0))return null;
+      return {width:snap32(Math.sqrt(pixels*ratio)),height:snap32(Math.sqrt(pixels/ratio))};
+    }
+    function matchRefVideoOutput(size,seconds){
+      $('width').value=size.width;
+      $('height').value=size.height;
+      $('length_mode').value='seconds';
+      $('duration').value=seconds.toFixed(2);
+      $('playback_speed').value='1';
+      $('frames').value=snapFrames(seconds*24);
+      updateDur();
+    }
+    function syncReferenceFollow(){
+      const follow=$('ref_follow').checked;
+      $('ref_follow_details').hidden=!follow;
+      for(const id of ['ref_first_guide','ref_last_guide']){
+        const field=$(id);
+        if(follow&&!field.disabled)field.dataset.previous=field.value;
+        if(follow)field.value=id==='ref_first_guide'?'1':'0';
+        else if(field.disabled)field.value=field.dataset.previous||'0';
+        field.disabled=follow;
+      }
+      if(!follow)return;
+      const st=REF_VIDEO_EDIT_STATE[1],seconds=(st.end??st.duration)-st.start;
+      const size=refVideoOutputSize($('ref_video_preview_1'));
+      if(size&&validRefVideoLength(seconds))matchRefVideoOutput(size,seconds);
+    }
+    $('ref_follow').addEventListener('change',syncReferenceFollow);
+    function syncRefVideoEditor(changed='',typing=false){
       const idx=REF_VIDEO_MODAL_INDEX;if(!idx||!REF_VIDEO_MODAL_DRAFT)return;const st=REF_VIDEO_MODAL_DRAFT,v=$('ref_video_editor');
       const d=Math.max(.01,Number(st.duration||v.duration||0));
       const sn=$('ref_video_start_num'),en=$('ref_video_end_num'),sr=$('ref_video_start_range'),er=$('ref_video_end_range');
       let start=Number(changed==='start_range'?sr.value:sn.value);let end=Number(changed==='end_range'?er.value:en.value);
       if(!Number.isFinite(start))start=0;if(!Number.isFinite(end))end=d;start=Math.max(0,Math.min(d,start));end=Math.max(0,Math.min(d,end));
       if(start>end){if(changed.startsWith('start'))end=start;else start=end}
-      st.start=start;st.end=end;for(const x of [sr,er,sn,en])x.max=String(d);sn.value=sr.value=start.toFixed(2);en.value=er.value=end.toFixed(2);
-      const selected=Math.max(0,end-start);$('ref_video_editor_range').textContent=`${start.toFixed(2)}–${end.toFixed(2)} s of ${d.toFixed(2)} s`;$('ref_video_editor_length').innerHTML=`<b>${selected.toFixed(2)} s</b> selected`;
-      $('ref_video_editor_length').style.color=(selected>=2&&selected<=15.05)?'':'#ff8181';
+      st.start=start;st.end=end;
+      for(const x of [sr,er,sn,en])x.max=String(d);
+      sr.value=start.toFixed(2);er.value=end.toFixed(2);
+      // Formatting on every keystroke moves the caret and breaks decimal entry.
+      if(!typing){sn.value=start.toFixed(2);en.value=end.toFixed(2)}
+      const selected=Math.max(0,end-start),valid=validRefVideoLength(selected);
+      $('ref_video_editor_range').textContent=`${start.toFixed(2)}–${end.toFixed(2)} s of ${d.toFixed(2)} s`;
+      $('ref_video_editor_length').innerHTML=`<b>${selected.toFixed(2)} s</b> selected`;
+      $('ref_video_editor_length').style.color=valid?'':'#ff8181';
+      const size=refVideoOutputSize(v);
+      const following=$('ref_follow').checked;
+      $('ref_video_match').disabled=!size||following;
+      if(following)$('ref_video_match').checked=idx===1;
+      $('ref_video_match_label').textContent=following&&idx!==1?'Output follows Video 1':
+        !size?'Match unavailable with a fixed canvas':
+        valid?`Match output · ${size.width}×${size.height} · ${selected.toFixed(2)} s · 1×`:
+        'Match output duration and aspect ratio at 1×';
       if(changed.startsWith('start'))try{v.currentTime=start}catch(e){};if(changed.startsWith('end'))try{v.currentTime=end}catch(e){}
     }
     function openRefVideoEditor(index){
       const input=$('ref_video_'+index),preview=$('ref_video_preview_'+index);if(!input.files[0]||!preview.src)return;REF_VIDEO_MODAL_INDEX=index;
+      $('ref_video_match').checked=false;
+      $('ref_video_tag').textContent=`<Video ${index}>`;
       const st=REF_VIDEO_EDIT_STATE[index];REF_VIDEO_MODAL_DRAFT={start:Number(st.start||0),end:Number.isFinite(st.end)?Number(st.end):null,duration:Number(st.duration||0)};$('ref_video_modal_title').textContent=`Reference Video ${index} · trim + frame assignment`;
       const v=$('ref_video_editor');v.src=preview.src;v.onloadedmetadata=()=>{const d=REF_VIDEO_MODAL_DRAFT;d.duration=Number(v.duration||d.duration||0);if(!Number.isFinite(d.end)||d.end<=0||d.end>d.duration)d.end=d.duration;$('ref_video_start_num').value=String(d.start||0);$('ref_video_end_num').value=String(d.end||d.duration);syncRefVideoEditor();try{v.currentTime=d.start||0}catch(e){}};
       $('ref_video_assign_slot').value=String(firstEmptyRefImageSlot());$('ref_video_modal').classList.add('show');try{v.load()}catch(e){}
@@ -12361,11 +12497,32 @@ Set pass=true only at >= {NEXT_SCENE_STILL_AUDIT_THRESHOLD}/100 and production u
       $('ref_video_modal').classList.remove('show');const v=$('ref_video_editor');try{v.pause()}catch(e){}v.removeAttribute('src');try{v.load()}catch(e){}REF_VIDEO_MODAL_INDEX=0;REF_VIDEO_MODAL_DRAFT=null;
     }
     $('ref_video_modal_close').onclick=closeRefVideoEditor;$('ref_video_modal_cancel').onclick=closeRefVideoEditor;$('ref_video_modal').addEventListener('click',e=>{if(e.target===$('ref_video_modal'))closeRefVideoEditor()});
-    $('ref_video_start_range').addEventListener('input',()=>syncRefVideoEditor('start_range'));$('ref_video_end_range').addEventListener('input',()=>syncRefVideoEditor('end_range'));$('ref_video_start_num').addEventListener('input',()=>syncRefVideoEditor('start_num'));$('ref_video_end_num').addEventListener('input',()=>syncRefVideoEditor('end_num'));
+    for(const edge of ['start','end']){
+      const field=$('ref_video_'+edge+'_num');
+      field.addEventListener('input',()=>syncRefVideoEditor(edge+'_num',true));
+      field.addEventListener('change',()=>syncRefVideoEditor(edge+'_num'));
+      $('ref_video_'+edge+'_range').addEventListener('input',()=>syncRefVideoEditor(edge+'_range'));
+    }
     $('ref_video_mark_in').onclick=()=>{const v=$('ref_video_editor');$('ref_video_start_num').value=Number(v.currentTime||0).toFixed(2);syncRefVideoEditor('start_num')};
     $('ref_video_mark_out').onclick=()=>{const v=$('ref_video_editor');$('ref_video_end_num').value=Number(v.currentTime||0).toFixed(2);syncRefVideoEditor('end_num')};
     $('ref_video_full_clip').onclick=()=>{const st=REF_VIDEO_MODAL_DRAFT;if(!st)return;$('ref_video_start_num').value='0';$('ref_video_end_num').value=String(st.duration||0);syncRefVideoEditor('end_num')};
-    $('ref_video_modal_apply').onclick=async()=>{const idx=REF_VIDEO_MODAL_INDEX;if(!idx||!REF_VIDEO_MODAL_DRAFT)return;syncRefVideoEditor();const draft=REF_VIDEO_MODAL_DRAFT,selected=(draft.end??draft.duration)-draft.start;if(selected<2||selected>15.05){await uiAlert(`Select between 2 and 15 seconds. Current selection is ${selected.toFixed(2)} s.`,'Reference video trim');return}REF_VIDEO_EDIT_STATE[idx]={start:draft.start,end:draft.end,duration:draft.duration};const committed=REF_VIDEO_EDIT_STATE[idx];syncRefVideoTrimLabel(idx);closeRefVideoEditor();say(`reference video ${idx} trim · ${committed.start.toFixed(2)}–${committed.end.toFixed(2)} s`)};
+    $('ref_video_modal_apply').onclick=async()=>{
+      const idx=REF_VIDEO_MODAL_INDEX,draft=REF_VIDEO_MODAL_DRAFT;
+      if(!idx||!draft)return;
+      syncRefVideoEditor();
+      const selected=draft.end-draft.start;
+      if(!validRefVideoLength(selected)){
+        await uiAlert(`Select between 2 and 15 seconds. Current selection is ${selected.toFixed(2)} s.`,'Reference video trim');
+        return;
+      }
+      const size=$('ref_video_match').checked && refVideoOutputSize($('ref_video_editor'));
+      if(size)matchRefVideoOutput(size,selected);
+      REF_VIDEO_EDIT_STATE[idx]={start:draft.start,end:draft.end,duration:draft.duration};
+      syncRefVideoTrimLabel(idx);
+      closeRefVideoEditor();
+      say(`reference video ${idx} trim · ${draft.start.toFixed(2)}–${draft.end.toFixed(2)} s`+
+        (size?` · output ${size.width}×${size.height} · ${selected.toFixed(2)} s`:''));
+    };
     $('ref_video_assign_frame').onclick=async()=>{
       const idx=REF_VIDEO_MODAL_INDEX,v=$('ref_video_editor'),slot=Math.max(1,Math.min(9,Number($('ref_video_assign_slot').value||1)));if(!idx||!v.videoWidth||!v.videoHeight)return;
       for(let i=1;i<slot;i++){if(!$('ref_image_'+i).files[0]){await uiAlert(`Picture ${slot} would create a gap. Fill Picture ${i} first, or assign this frame to the first empty slot.`,'Reference image slots');return}}
@@ -12920,7 +13077,6 @@ Set pass=true only at >= {NEXT_SCENE_STILL_AUDIT_THRESHOLD}/100 and production u
       $('err').textContent=m;$('go').disabled=false;$('pb').style.width='0';refreshTimeline(true)}
 
     async function submitGeneration(){
-      await applyManagedLoraOutputPreset({announce:false});
       const conflict=accelerationConflict();
       if(conflict){
         mlTrack('notebook_h3_generate_validation_blocked',{action:'acceleration_conflict',target:'#go',meta:{code:'acceleration_conflict'},immediate:true});
@@ -12928,6 +13084,39 @@ Set pass=true only at >= {NEXT_SCENE_STILL_AUDIT_THRESHOLD}/100 and production u
         await uiAlert(conflict,'Choose one acceleration option');
         return;
       }
+      const mode=currentModelMode();
+      if(mode==='ref2va'){
+        let total=0;
+        for(let i=1;i<=3;i++){
+          if(!$('ref_video_'+i).files[0])continue;
+          const st=REF_VIDEO_EDIT_STATE[i];
+          if(!st.duration)continue; // The server can probe a file the browser cannot preview.
+          const seconds=(st.end??st.duration)-st.start;
+          if(!validRefVideoLength(seconds)){
+            say(`Trim Video ${i} to 2–15 seconds, apply the trim, then queue again.`);
+            openRefVideoEditor(i);
+            return;
+          }
+          total+=seconds;
+        }
+        if(total>15.05){
+          await uiAlert(`Selected ${total.toFixed(2)} s across all reference videos. Trim the combined selection to 15 seconds or less.`,'Reference video length');
+          return;
+        }
+      }
+      if(mode==='ref2va'&&$('ref_follow').checked){
+        if(!$('ref_image_1').files[0]||!$('ref_video_1').files[0]){
+          return uiAlert('Choose Picture 1 and Video 1 to use this option.','Follow Video 1');
+        }
+        if($('continuity_enabled').checked){
+          return uiAlert('Turn off clip continuity to start a new shot on Picture 1.','Follow Video 1');
+        }
+        if(!refVideoOutputSize($('ref_video_preview_1'))||!REF_VIDEO_EDIT_STATE[1].duration){
+          return uiAlert('Load a playable video and turn off fixed-size projection LoRAs to match its framing.','Follow Video 1');
+        }
+        syncReferenceFollow();
+      }
+      await applyManagedLoraOutputPreset({announce:false});
       try{
         await ensureActiveManagedLorasInstalled();
       }catch(err){
@@ -12936,7 +13125,6 @@ Set pass=true only at >= {NEXT_SCENE_STILL_AUDIT_THRESHOLD}/100 and production u
         await uiAlert(msg,'LoRA download failed');
         return;
       }
-      const mode=currentModelMode();
       const segs=((window.H3TIMELINE||{}).segments)||[];
       const usePrevious=$('continuity_enabled').checked && segs.length>0 && (mode==='fl2va'||$('continuation_mode').value==='motion');
       const timelineAction=usePrevious?'continue':'new';
@@ -12962,6 +13150,11 @@ Set pass=true only at >= {NEXT_SCENE_STILL_AUDIT_THRESHOLD}/100 and production u
       fd.append('review_before_timeline',$('review_before_timeline').checked?'1':'0');
       fd.append('timeline_action',timelineAction);fd.append('input_mode',mode);fd.append('ref_image_size',$('ref_image_size').value);fd.append('action','0');fd.append('action_strength','0');fd.append('lightning',Math.abs(lightningSubmit)>1e-6?'1':'0');
       if(mode==='ref2va'){
+        if($('ref_follow').checked){
+          fd.set('ref_follow','1');
+          const direction=$('ref_follow_instruction').textContent.trim(),prompt=$('prompt').value.trim();
+          if(!prompt.startsWith(direction))fd.set('prompt',[direction,prompt].filter(Boolean).join('\n\n'));
+        }
         for(const k of ['ref_first_guide','ref_last_guide'])fd.append(k,$(k).value);
         fd.append('ref_video_audio',$('ref_video_audio').checked?'1':'0');
         for(let i=1;i<=9;i++) if($('ref_image_'+i).files[0]) fd.append('ref_image_'+i,$('ref_image_'+i).files[0]);

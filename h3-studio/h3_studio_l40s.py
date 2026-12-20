@@ -10395,6 +10395,32 @@ Set pass=true only at >= {NEXT_SCENE_STILL_AUDIT_THRESHOLD}/100 and production u
     .footerlink{display:block;text-align:center;color:#62646d;text-decoration:none;font-size:9px;margin:6px 0 2px}.footerlink:hover{color:var(--accent)}
     @media(max-width:1100px){.topdock{grid-template-columns:minmax(160px,1fr) auto}.main{grid-template-rows:36px minmax(0,1fr) 138px}.gpuoverlay{right:7px;top:7px}}
     @media(max-width:850px){body{overflow:auto}.wrap{height:auto;grid-template-columns:1fr}.side{border-right:0;border-bottom:1px solid var(--line);max-height:none}.main{height:auto;overflow:visible;grid-template-rows:auto 420px 152px;min-height:0}.topdock{grid-template-columns:1fr}.floatpanel.history{left:8px;top:48px}.floatpanel.queue{right:8px;bottom:8px}.timelinehead{align-items:flex-start}.timelineactions{justify-content:flex-start}.projectpopover{left:8px;right:8px;width:auto}.projectline{grid-template-columns:1fr auto}.imageslot{height:126px}.refimageslots{grid-template-columns:1fr 1fr}.consolebox{left:8px;right:8px;top:56px;width:auto}}
+    /* Keep the title and actions visible even when the editor needs to scroll. */
+    .trimmodal{padding:clamp(6px,2vmin,18px)}
+    .trimdialog{display:flex;flex-direction:column;max-width:100%;max-height:100%}
+    .trimdialog .uihead,.trimdialog .uiactions{flex:none}
+    .trimdialog .uihead{padding:6px 12px}
+    .trimdialog .uiclose{flex:none}
+    .trimdialog .uiactions{flex-wrap:wrap;padding:8px 12px;border-top:1px solid var(--line)}
+    .trimdialog .uibody{min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+    .trimdialog .uibody::-webkit-scrollbar{display:block;width:6px}
+    .trimdialog .uibody::-webkit-scrollbar-thumb{background:#454751;border-radius:4px}
+    .trimcontrols,.trimfield{min-width:0}
+    .trimvideo{object-fit:contain;max-height:clamp(130px,calc(100dvh - 430px),290px)}
+    .trimsummary,.trimfield label,.trimhint{font-size:10px}
+    .trimhint{color:#9497a3}
+    @media(min-width:440px){.trimgrid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+    @media(min-width:640px) and (max-height:720px){
+      .trimdialog{width:min(984px,100%)}
+      .trimdialog .uibody{display:grid;grid-template-columns:minmax(0,1fr) minmax(380px,1fr);gap:14px;align-items:center;padding:10px 12px}
+      .trimvideo{height:clamp(150px,calc(100dvh - 136px),290px);max-height:none}
+      .trimsummary{margin-top:0}
+    }
+    @media(max-height:400px){
+      .trimdialog .uihead,.trimdialog .uiactions{padding:4px 10px}
+      .trimdialog .uibody{padding:6px 10px}
+      .trimfield{padding:6px}
+    }
     </style></head><body><div class=wrap>
     <div class=side>
     <a class=brand href="https://missinglink.build" target="_blank" rel="noopener"><img id=logo src="https://raw.githubusercontent.com/PotentiallyARobot/MissingLink-Extras/main/image-edit-studio/static/app_logo.png?v=2" alt="" onerror="this.style.display='none'"><span><span class=ml>MISSINGLINK</span> <span class=st>MINIMAX H3</span></span></a>
@@ -10689,23 +10715,25 @@ Set pass=true only at >= {NEXT_SCENE_STILL_AUDIT_THRESHOLD}/100 and production u
         <div class=hint>HF_TOKEN is only needed for private/gated Hugging Face files. CIVITAI_API_KEY is optional and is only needed when CivitAI itself requires authentication for the selected file.</div>
       </div>
     </div>
-    <div id=clip_trim_modal class=uimodal role=dialog aria-modal=true aria-labelledby=clip_trim_title>
+    <div id=clip_trim_modal class="uimodal trimmodal" role=dialog aria-modal=true aria-labelledby=clip_trim_title>
       <div class="uidialog trimdialog">
         <div class=uihead><b id=clip_trim_title>Trim timeline clip</b><button id=clip_trim_close class=uiclose type=button>✕</button></div>
         <div class=uibody>
           <video id=clip_trim_video class=trimvideo controls preload=metadata></video>
-          <div class=trimsummary><span id=clip_trim_range>Frames 1–1</span><span id=clip_trim_length><b>0.00 s</b> selected</span></div>
-          <div class=trimgrid>
-            <div class=trimfield>
-              <label>Start frame <input id=clip_trim_start_num type=number min=1 step=1 value=1></label>
-              <input id=clip_trim_start type=range min=1 max=1 step=1 value=1 aria-label="Clip start frame">
+          <div class=trimcontrols>
+            <div class=trimsummary><span id=clip_trim_range>Frames 1–1</span><span id=clip_trim_length><b>0.00 s</b> selected</span></div>
+            <div class=trimgrid>
+              <div class=trimfield>
+                <label>Start frame <input id=clip_trim_start_num type=number min=1 step=1 value=1></label>
+                <input id=clip_trim_start type=range min=1 max=1 step=1 value=1 aria-label="Clip start frame">
+              </div>
+              <div class=trimfield>
+                <label>End frame <input id=clip_trim_end_num type=number min=1 step=1 value=1></label>
+                <input id=clip_trim_end type=range min=1 max=1 step=1 value=1 aria-label="Clip end frame">
+              </div>
             </div>
-            <div class=trimfield>
-              <label>End frame <input id=clip_trim_end_num type=number min=1 step=1 value=1></label>
-              <input id=clip_trim_end type=range min=1 max=1 step=1 value=1 aria-label="Clip end frame">
-            </div>
+            <div class=trimhint>Non-destructive trim: shorten the clip, or extend it back toward its original first/last frame. The original render stays in History.</div>
           </div>
-          <div class=trimhint>Non-destructive trim: shorten the clip, or extend it back toward its original first/last frame. The original render stays in History.</div>
         </div>
         <div class=uiactions><div class=trimactionsleft><button id=clip_trim_reset type=button>FULL CLIP</button></div><button id=clip_trim_cancel class=uicancel type=button>Cancel</button><button id=clip_trim_apply class="uiconfirm neutral" type=button>Apply trim</button></div>
       </div>
