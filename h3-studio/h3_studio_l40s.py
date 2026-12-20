@@ -5218,7 +5218,8 @@ if _CU130_CHILD:
                 base = call(gguf_loader, unet_name=unet)[0]
                 log(f"  ✓ GGUF loader -> {gguf_loader}")
             else:
-                base, = call("UNETLoader", unet_name=unet, weight_dtype=weight_dtype)
+                from h3_pdd import load_h3_unet
+                base = load_h3_unet(unet, weight_dtype, call, log)
             PROG["stage"] = "loading clip"
             clip, = call("CLIPLoader",
                          clip_name=TEXT_ENCODER_FILE,

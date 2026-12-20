@@ -1245,6 +1245,11 @@ def _start_ui_child(_self, _env, _port):
     """Start the isolated cu130 UI and stream its startup log into this cell."""
     _env = _env.copy()
     _env["PYTHONUNBUFFERED"] = "1"
+    # The child script is copied to /content. Keep sibling Studio modules importable.
+    _studio_dir = _pl.Path(globals().get("__file__", "h3_studio_3.py")).resolve().parent
+    if not (_studio_dir / "h3_pdd.py").is_file():
+        _studio_dir = _pl.Path("/content/MissingLink-Extras/h3-studio")
+    _env["PYTHONPATH"] = _os.pathsep.join(filter(None, (_env.get("PYTHONPATH"), str(_studio_dir))))
     _log_path = f"/content/h3_v86_ui_child_{_port}.log"
     try:
         _pl.Path(_log_path).unlink()
@@ -4302,7 +4307,8 @@ if _CU130_CHILD:
                 base = call(gguf_loader, unet_name=unet)[0]
                 log(f"  ✓ GGUF loader -> {gguf_loader}")
             else:
-                base, = call("UNETLoader", unet_name=unet, weight_dtype=weight_dtype)
+                from h3_pdd import load_h3_unet
+                base = load_h3_unet(unet, weight_dtype, call, log)
             PROG["stage"] = "loading clip"
             clip, = call("CLIPLoader",
                          clip_name=TEXT_ENCODER_FILE,
