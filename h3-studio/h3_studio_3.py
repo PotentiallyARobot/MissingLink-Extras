@@ -2404,6 +2404,8 @@ if _CU130_CHILD:
         log(f"✓ ComfyUI source bootstrapped: {target}")
 
     _ensure_comfyui_source()
+    from h3_comfy_deps import ensure_comfy_extensions
+    ensure_comfy_extensions(COMFY_DIR)
 
     subprocess.run(["pkill","-9","-f","ComfyUI/main.py"], check=False)
     subprocess.run(["pkill","-9","-f","cloudflared"], check=False)

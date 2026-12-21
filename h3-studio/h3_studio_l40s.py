@@ -173,7 +173,7 @@ def _h3_launch_cuda13():
     dep_key = hashlib.sha256((req.read_bytes() if req.exists() else b'no-comfy-yet') + b'ada-cu130-target-deps-v2').hexdigest()
     marker = root / 'dependencies.sha256'
     if bucket_ready:
-        print('CUDA13: using snapshot dependencies; skipping pip updates from changing Comfy requirements.', flush=True)
+        print('CUDA13: using snapshot dependencies. The child will check ComfyUI extension versions.', flush=True)
     elif not marker.exists() or marker.read_text() != dep_key:
         if req.exists():
             import re
@@ -184,7 +184,7 @@ def _h3_launch_cuda13():
             run(pip + ['install', '--upgrade', '--no-deps', '--target', extras, '-r', filtered],
                 'install Comfy packages without replacing private Torch (V73 policy)')
         run(pip + ['install', '--upgrade', '--no-deps', '--target', extras,
-            'comfy-kitchen', 'comfy-aimdo', 'flask', 'requests',
+            'flask', 'requests',
             'huggingface_hub', 'pillow', 'numpy', 'psutil', 'safetensors', 'ninja',
             'setuptools==74.1.3', 'wheel==0.43.0', 'packaging==23.2'], 'install studio and Sage build dependencies')
         marker.write_text(dep_key)
@@ -1190,6 +1190,8 @@ if _CU130_CHILD:
         log(f"✓ ComfyUI source bootstrapped: {target}")
 
     _ensure_comfyui_source()
+    from h3_comfy_deps import ensure_comfy_extensions
+    ensure_comfy_extensions(COMFY_DIR)
 
     # Library mode does not require terminating other ComfyUI or tunnel processes.
 
@@ -3183,8 +3185,7 @@ if _CU130_CHILD:
     V73_THREADS = 256
     _V73_LIB = _V73_FN = None
     _V73_BUILD_REPORT = {}
-    _V73_ACTIVE_ROLES = {'qkv'}
-    _V73_ROLE_VERIFIED = {'qkv': False, 'fc1': False}
+    _V73_ROLE_VERIFIED = {'qkv': False}
     _V73_REPORTS = {}
     _V73_ENABLED = os.environ.get('H3_V73_QKV_COMPACTION', '1') == '1'
 
@@ -3857,13 +3858,24 @@ if _CU130_CHILD:
         _, _, dit, _ = _resolve_compile_target(model_patcher)
         blocks = list(getattr(dit, 'blocks', ()))
         if not blocks or any(not callable(getattr(getattr(getattr(b, 'attn', None), 'qkv_proj', None), 'forward', None))
-                             or not callable(getattr(getattr(getattr(b, 'mlp', None), 'fc1', None), 'forward', None)) for b in blocks):
+                             or not callable(getattr(getattr(b, 'norm1', None), 'register_forward_hook', None)) for b in blocks):
             raise RuntimeError('V73: unsupported MiniMax block layout')
         restores = []
         original_mod = _minimax_model._mod_scale_shift
 
+        # Only norm1 feeds QKV. ComfyUI can split norm2's modulated tensor
+        # and write MLP results into its views before fc1 can unwrap it.
+        qkv_input = None
+
+        def remember_qkv_input(module, args, output):
+            nonlocal qkv_input
+            qkv_input = output
+
         def deferred_mod(h, shift, scale, segments):
-            if not _v73_supported(h, shift, scale, segments):
+            nonlocal qkv_input
+            is_qkv = h is qkv_input
+            qkv_input = None
+            if not is_qkv or not _v73_supported(h, shift, scale, segments):
                 return original_mod(h, shift, scale, segments)
             return _V72DeferredMod(h, shift, scale, segments)
 
@@ -3872,7 +3884,7 @@ if _CU130_CHILD:
             lambda: setattr(_minimax_model, "_mod_scale_shift", original_mod)
         )
 
-        counts = {"qkv": 0, "fc1": 0}
+        counts = {"qkv": 0}
 
         def wrap(module, role):
             fallback_forward = module.forward
@@ -3880,10 +3892,6 @@ if _CU130_CHILD:
             def forward(x, *args, **kwargs):
                 if not isinstance(x, _V72DeferredMod):
                     return fallback_forward(x, *args, **kwargs)
-
-                if role not in _V73_ACTIVE_ROLES:
-                    stock_x = _v72_materialize_stock(x, original_mod)
-                    return fallback_forward(stock_x, *args, **kwargs)
 
                 if args or kwargs:
                     stock_x = _v72_materialize_stock(x, original_mod)
@@ -3949,8 +3957,9 @@ if _CU130_CHILD:
             counts[role] += 1
 
         for block in blocks:
+            hook = block.norm1.register_forward_hook(remember_qkv_input)
+            restores.append(hook.remove)
             wrap(block.attn.qkv_proj, "qkv")
-            wrap(block.mlp.fc1, "fc1")
 
         def restore():
             for fn in reversed(restores):
